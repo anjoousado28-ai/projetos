@@ -229,6 +229,7 @@
   function guideRect() {
     var vw = video.videoWidth, vh = video.videoHeight;
     var box = video.getBoundingClientRect();
+    if (!box.width || !box.height) box = { width: vw, height: vh };
     var s = Math.max(box.width / vw, box.height / vh);
     var dispW = box.width / s, dispH = box.height / s;
     var offX = (vw - dispW) / 2, offY = (vh - dispH) / 2;
@@ -236,7 +237,7 @@
     return [offX + (dispW - sw) / 2, offY + (dispH - sh) / 2, sw, sh];
   }
 
-  var tick = 0, lastAutoOcr = 0, ocrRunning = false;
+  var tick = 0, lastAutoOcr = 0, ocrRunning = false, liveVotes = {};
   function scanFrame() {
     if (!stream || busy || confirmOpen() || video.readyState < 2) return;
     var vw = video.videoWidth, vh = video.videoHeight;
@@ -262,19 +263,32 @@
   // Texto (vidro): lê o retângulo sozinho, de tempos em tempos, e só mostra se achar VIN válido.
   function autoOcr() {
     if (ocrRunning || Date.now() - lastAutoOcr < 900) return;
-    ocrRunning = true; lastAutoOcr = Date.now();
-    var g = guideRect();
-    var snap = document.createElement('canvas');
-    snap.width = Math.round(g[2]); snap.height = Math.round(g[3]);
-    snap.getContext('2d').drawImage(video, g[0], g[1], g[2], g[3], 0, 0, snap.width, snap.height);
-    var flip = (tick >> 2) % 2 === 1;
-    ocrCanvas(prepCanvas(snap, 0, 0, snap.width, snap.height, flip ? 'bin' : false), '6').then(function (text) {
+    lastAutoOcr = Date.now();
+    var prepared;
+    try {
+      var g = guideRect();
+      var snap = document.createElement('canvas');
+      snap.width = Math.max(1, Math.round(g[2])); snap.height = Math.max(1, Math.round(g[3]));
+      snap.getContext('2d').drawImage(video, g[0], g[1], g[2], g[3], 0, 0, snap.width, snap.height);
+      var flip = (tick >> 2) % 2 === 1;
+      prepared = prepCanvas(snap, 0, 0, snap.width, snap.height, flip ? 'bin' : false);
+    } catch (e) { return; }
+    ocrRunning = true;
+    ocrCanvas(prepared, '6').then(function (text) {
       if (!stream || confirmOpen()) return;
-      var c = VIN.fromOcr(text);
-      if (c.valid.length) handleOcr(text, 'texto · câmera');
+      var c = VIN.fromOcr(text), now = Date.now();
+      // Só mostra quando o mesmo VIN sai igual em 2 leituras seguidas (em até 6 s).
+      for (var k in liveVotes) if (now - liveVotes[k].t > 6000) delete liveVotes[k];
+      c.valid.forEach(function (v) {
+        var e = liveVotes[v] || (liveVotes[v] = { n: 0, t: now });
+        e.n++; e.t = now;
+      });
+      var hit = c.valid.filter(function (v) { return liveVotes[v].n >= 2; })[0];
+      if (hit) { liveVotes = {}; handleOcr(hit, 'texto · câmera'); }
+      else if (c.valid.length) $('scanState').textContent = 'Achei um VIN, conferindo…';
     }).catch(function () {}).then(function () {
       ocrRunning = false; lastAutoOcr = Date.now();
-      if (stream && !busy) $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
+      if (stream && !busy && !Object.keys(liveVotes).length) $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
     });
   }
 
@@ -309,7 +323,7 @@
       $('btnCam').classList.add('hidden');
       $('btnOcr').classList.remove('hidden');
       $('btnStop').classList.remove('hidden');
-      $('scanState').textContent = 'Procurando código de barras…';
+      $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
       setupTrackControls();
       scanTimer = setInterval(scanFrame, 300);
     }).catch(function (e) {
@@ -387,6 +401,10 @@
         logger: function (m) {
           if (m.status && m.status.indexOf('loading') === 0) $('scanState').textContent = 'Preparando leitor de texto… ' + Math.round((m.progress || 0) * 100) + '%';
         }
+      }, {
+        // Sem dicionário de inglês: VIN não é palavra, e o dicionário "corrige" letras para formar palavras.
+        load_system_dawg: '0', load_freq_dawg: '0', load_unambig_dawg: '0',
+        load_punc_dawg: '0', load_number_dawg: '0', load_bigram_dawg: '0'
       });
     }).then(function (w) {
       return w.setParameters({
@@ -442,26 +460,61 @@
     return c;
   }
 
+  // O OCR às vezes cola palavras ("FORD1FTFW..."). Recoloca os espaços pela distância real
+  // entre as letras na imagem, para o VIN sair separado do texto vizinho.
+  function spacedText(data) {
+    var blocks = data && data.blocks;
+    if (!blocks || !blocks.length) return (data && data.text) || '';
+    var out = [];
+    blocks.forEach(function (b) {
+      (b.paragraphs || []).forEach(function (p) {
+        (p.lines || []).forEach(function (l) {
+          var syms = [];
+          (l.words || []).forEach(function (w, wi) {
+            (w.symbols || []).forEach(function (s, si) { syms.push({ t: s.text, b: s.bbox, newWord: si === 0 && wi > 0 }); });
+          });
+          if (!syms.length) { out.push(l.text || ''); return; }
+          var widths = syms.map(function (s) { return s.b.x1 - s.b.x0; }).sort(function (a, b) { return a - b; });
+          var cw = widths[Math.floor(widths.length / 2)] || 1;
+          var str = syms[0].t;
+          for (var i = 1; i < syms.length; i++) {
+            var gap = syms[i].b.x0 - syms[i - 1].b.x1;
+            str += (syms[i].newWord || gap > cw * 0.6 ? ' ' : '') + syms[i].t;
+          }
+          out.push(str);
+        });
+      });
+    });
+    return out.join('\n');
+  }
+
   // Uma leitura por vez (fila), com o modo de página pedido: 6 = bloco, 7 = uma linha, 11 = texto solto.
   var ocrQueue = Promise.resolve(), curPsm = '6';
   function ocrCanvas(c, psm) {
     psm = psm || '6';
     var job = ocrQueue.then(function () { return getWorker(); }).then(function (w) {
       var set = psm === curPsm ? Promise.resolve() : w.setParameters({ tessedit_pageseg_mode: psm }).then(function () { curPsm = psm; });
-      return set.then(function () { return w.recognize(c); });
-    }).then(function (r) { return r.data.text || ''; });
+      return set.then(function () { return w.recognize(c, {}, { text: true, blocks: true }); });
+    }).then(function (r) { return spacedText(r.data); });
     ocrQueue = job.catch(function () {});
     return job;
   }
 
   // Lê texto com vários tratamentos (normal, P&B, invertido) e modos; para no primeiro VIN válido.
   function ocrRegion(src, sx, sy, sw, sh) {
-    var modes = [[false, '6'], ['bin', '6'], [false, '7'], [true, '6'], ['bin', '11']], fallback = '';
+    // Votação: para quando o mesmo VIN sai em 2 tratamentos diferentes. Devolve os VINs
+    // mais votados primeiro (um por linha); sem nenhum válido, devolve o melhor texto lido.
+    var modes = [[false, '6'], ['bin', '6'], [false, '7'], [true, '6'], ['bin', '11']], fallback = '', votes = {};
+    function result() {
+      var keys = Object.keys(votes).sort(function (a, b) { return votes[b] - votes[a]; });
+      return keys.length ? keys.join('\n') : fallback;
+    }
     function next(i) {
-      if (i >= modes.length) return Promise.resolve(fallback);
+      if (i >= modes.length) return Promise.resolve(result());
       return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, modes[i][0]), modes[i][1]).then(function (t) {
         var c = VIN.fromOcr(t);
-        if (c.valid.length) return t;
+        c.valid.forEach(function (v) { votes[v] = (votes[v] || 0) + 1; });
+        for (var k in votes) if (votes[k] >= 2) return result();
         if (!fallback && c.invalid.length) fallback = t;
         return next(i + 1);
       });
