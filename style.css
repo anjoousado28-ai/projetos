@@ -40,7 +40,7 @@ input[type=text], input:not([type]), #manualInput, #confirmInput {
 
 .pick { background: var(--panel); border: 2px solid var(--blue); border-radius: 14px; padding: 12px; }
 .pick-wrap { position: relative; }
-.pick-wrap img { width: 100%; display: block; border-radius: 8px; touch-action: manipulation; }
+.pick-wrap img { width: 100%; display: block; border-radius: 8px; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .pick-mark { position: absolute; border: 3px solid #facc15; border-radius: 6px; pointer-events: none; }
 .confirm { background: var(--panel); border: 2px solid var(--amber); border-radius: 14px; padding: 12px; }
 .confirm-title { font-weight: 700; margin-bottom: 8px; }

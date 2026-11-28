@@ -225,17 +225,57 @@
     return decodeCanvas(r);
   }
 
-  var rotateTick = 0;
+  // Retângulo amarelo da tela, em pixels do vídeo (considera o corte do "cover").
+  function guideRect() {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    var box = video.getBoundingClientRect();
+    var s = Math.max(box.width / vw, box.height / vh);
+    var dispW = box.width / s, dispH = box.height / s;
+    var offX = (vw - dispW) / 2, offY = (vh - dispH) / 2;
+    var sw = dispW * 0.9, sh = dispH * 0.24;
+    return [offX + (dispW - sw) / 2, offY + (dispH - sh) / 2, sw, sh];
+  }
+
+  var tick = 0, lastAutoOcr = 0, ocrRunning = false;
   function scanFrame() {
     if (!stream || busy || confirmOpen() || video.readyState < 2) return;
     var vw = video.videoWidth, vh = video.videoHeight;
     if (!vw) return;
-    var scale = Math.min(1, 1280 / Math.max(vw, vh));
-    canvas.width = Math.round(vw * scale); canvas.height = Math.round(vh * scale);
-    canvas.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, canvas.width, canvas.height);
-    var t = decodeCanvas(canvas);
-    if (!t && (rotateTick++ % 3 === 0)) t = decodeRotations(canvas);
-    if (t) handleBarcode(t, 'código de barras', true);
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    var t = null, mode = tick++ % 4;
+    if (mode === 1 || mode === 3) {
+      // Retângulo amarelo em resolução cheia (barras finas da etiqueta da porta).
+      var g = guideRect();
+      canvas.width = Math.round(g[2]); canvas.height = Math.round(g[3]);
+      ctx.drawImage(video, g[0], g[1], g[2], g[3], 0, 0, canvas.width, canvas.height);
+      t = decodeCanvas(canvas);
+    } else {
+      var scale = Math.min(1, 1280 / Math.max(vw, vh));
+      canvas.width = Math.round(vw * scale); canvas.height = Math.round(vh * scale);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      t = mode === 0 ? decodeCanvas(canvas) : decodeRotations(canvas);
+    }
+    if (t) { handleBarcode(t, 'código de barras', true); return; }
+    autoOcr();
+  }
+
+  // Texto (vidro): lê o retângulo sozinho, de tempos em tempos, e só mostra se achar VIN válido.
+  function autoOcr() {
+    if (ocrRunning || Date.now() - lastAutoOcr < 900) return;
+    ocrRunning = true; lastAutoOcr = Date.now();
+    var g = guideRect();
+    var snap = document.createElement('canvas');
+    snap.width = Math.round(g[2]); snap.height = Math.round(g[3]);
+    snap.getContext('2d').drawImage(video, g[0], g[1], g[2], g[3], 0, 0, snap.width, snap.height);
+    var flip = (tick >> 2) % 2 === 1;
+    ocrCanvas(prepCanvas(snap, 0, 0, snap.width, snap.height, flip ? 'bin' : false), '6').then(function (text) {
+      if (!stream || confirmOpen()) return;
+      var c = VIN.fromOcr(text);
+      if (c.valid.length) handleOcr(text, 'texto · câmera');
+    }).catch(function () {}).then(function () {
+      ocrRunning = false; lastAutoOcr = Date.now();
+      if (stream && !busy) $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
+    });
   }
 
   function startCamera() {
@@ -243,16 +283,29 @@
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       toast('Este navegador não dá acesso à câmera. Use "Foto".', 'err'); return;
     }
+    // No iPhone o vídeo precisa estar visível antes de tocar; senão a câmera não aparece.
+    $('viewport').classList.remove('hidden');
+    $('camError').classList.add('hidden');
     $('scanState').textContent = 'Abrindo câmera…';
+    $('btnCam').disabled = true;
+    video.setAttribute('playsinline', ''); video.setAttribute('muted', ''); video.muted = true;
     navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    }).catch(function (e) {
+      // Se a câmera não aceitar a resolução pedida, tenta o básico.
+      if (e && (e.name === 'OverconstrainedError' || e.name === 'NotReadableError')) {
+        return navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'environment' } });
+      }
+      throw e;
     }).then(function (s) {
       stream = s; track = s.getVideoTracks()[0];
       video.srcObject = s;
-      return video.play();
+      var p = video.play();
+      // Alguns iPhones não resolvem o play(); segue mesmo assim depois de 2 s.
+      return Promise.race([p || Promise.resolve(), new Promise(function (ok) { setTimeout(ok, 2000); })]);
     }).then(function () {
-      $('viewport').classList.remove('hidden');
+      $('btnCam').disabled = false;
       $('btnCam').classList.add('hidden');
       $('btnOcr').classList.remove('hidden');
       $('btnStop').classList.remove('hidden');
@@ -261,7 +314,13 @@
       scanTimer = setInterval(scanFrame, 300);
     }).catch(function (e) {
       stopCamera();
-      toast('Não consegui abrir a câmera (' + (e && e.name || e) + '). Libere a câmera para este site em Ajustes > Safari > Câmera.', 'err');
+      $('btnCam').disabled = false;
+      var name = e && e.name || String(e);
+      var msg = name === 'NotAllowedError'
+        ? 'Câmera bloqueada. No iPhone: Ajustes > Safari > Câmera > Permitir (ou Perguntar), depois feche e abra o app.'
+        : 'Não consegui abrir a câmera (' + name + (e && e.message ? ': ' + e.message : '') + '). Use "Foto do VIN".';
+      $('camError').textContent = msg; $('camError').classList.remove('hidden');
+      toast(msg, 'err');
     });
   }
 
@@ -340,8 +399,9 @@
 
   // Prepara a imagem: cinza, contraste e tamanho bom para o OCR.
   function prepCanvas(src, sx, sy, sw, sh, invert) {
-    var targetW = Math.max(1000, Math.min(2000, sw * 2));
-    var k = targetW / sw;
+    // Recorte pequeno é ampliado (até 4x); grande é reduzido para no máximo 2400 px.
+    var k = Math.max(0.3, Math.min(4, 1600 / sw));
+    if (sw * k > 2400) k = 2400 / sw;
     var c = document.createElement('canvas');
     c.width = Math.round(sw * k); c.height = Math.round(sh * k);
     var x = c.getContext('2d', { willReadFrequently: true });
@@ -382,16 +442,24 @@
     return c;
   }
 
-  function ocrCanvas(c) {
-    return getWorker().then(function (w) { return w.recognize(c); }).then(function (r) { return r.data.text || ''; });
+  // Uma leitura por vez (fila), com o modo de página pedido: 6 = bloco, 7 = uma linha, 11 = texto solto.
+  var ocrQueue = Promise.resolve(), curPsm = '6';
+  function ocrCanvas(c, psm) {
+    psm = psm || '6';
+    var job = ocrQueue.then(function () { return getWorker(); }).then(function (w) {
+      var set = psm === curPsm ? Promise.resolve() : w.setParameters({ tessedit_pageseg_mode: psm }).then(function () { curPsm = psm; });
+      return set.then(function () { return w.recognize(c); });
+    }).then(function (r) { return r.data.text || ''; });
+    ocrQueue = job.catch(function () {});
+    return job;
   }
 
-  // Lê texto em até 3 tratamentos (normal, invertido, preto e branco); para no primeiro VIN válido.
+  // Lê texto com vários tratamentos (normal, P&B, invertido) e modos; para no primeiro VIN válido.
   function ocrRegion(src, sx, sy, sw, sh) {
-    var modes = [false, true, 'bin'], fallback = '';
+    var modes = [[false, '6'], ['bin', '6'], [false, '7'], [true, '6'], ['bin', '11']], fallback = '';
     function next(i) {
       if (i >= modes.length) return Promise.resolve(fallback);
-      return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, modes[i])).then(function (t) {
+      return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, modes[i][0]), modes[i][1]).then(function (t) {
         var c = VIN.fromOcr(t);
         if (c.valid.length) return t;
         if (!fallback && c.invalid.length) fallback = t;
@@ -404,13 +472,7 @@
   $('btnOcr').onclick = function () {
     if (busy || !stream) return;
     var vw = video.videoWidth, vh = video.videoHeight;
-    // Mesmo retângulo da guia na tela (90% da largura, 24% da altura, centro), considerando o corte do "cover".
-    var box = video.getBoundingClientRect();
-    var s = Math.max(box.width / vw, box.height / vh);
-    var dispW = box.width / s, dispH = box.height / s;
-    var offX = (vw - dispW) / 2, offY = (vh - dispH) / 2;
-    var sw = dispW * 0.9, sh = dispH * 0.24;
-    var sx = offX + (dispW - sw) / 2, sy = offY + (dispH - sh) / 2;
+    var g = guideRect(), sx = g[0], sy = g[1], sw = g[2], sh = g[3];
     var snap = document.createElement('canvas');
     snap.width = vw; snap.height = vh;
     snap.getContext('2d').drawImage(video, 0, 0);
@@ -422,7 +484,7 @@
       toast('Erro no leitor de texto: ' + (e && e.message || e), 'err');
     }).then(function () {
       busy = false; $('btnOcr').disabled = false;
-      if (stream) $('scanState').textContent = 'Procurando código de barras…';
+      if (stream) $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
     });
   };
 
@@ -465,7 +527,7 @@
     pickSrc.getContext('2d').drawImage(img, 0, 0, pickSrc.width, pickSrc.height);
     $('pickImg').src = pickSrc.toDataURL('image/jpeg', 0.85);
     $('pickMark').classList.add('hidden');
-    $('pickState').textContent = 'Não achei código de barras. Toque em cima do VIN para ler o texto.';
+    $('pickState').textContent = 'Arraste o dedo em volta do VIN (ou toque em cima dele).';
     $('pickState').className = 'msg';
     $('pick').classList.remove('hidden');
     $('pick').scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -488,32 +550,69 @@
     }
     next(0, '').then(function (found) {
       if (found) { hidePick(); return; }
-      $('pickState').textContent = 'Não achei o VIN aí. Toque bem em cima dos números, tire outra foto mais de perto ou digite.';
+      $('pickState').textContent = 'Não achei o VIN aí. Arraste o dedo bem justo em volta dos 17 caracteres, ou tire outra foto mais de perto.';
       $('pickState').className = 'msg warn';
     }).catch(function (e) {
       $('pickState').textContent = 'Erro ao ler: ' + (e && e.message || e); $('pickState').className = 'msg err';
     }).then(function () { busy = false; });
   }
 
-  $('pickImg').addEventListener('click', function (e) {
-    if (!pickSrc) return;
-    var box = this.getBoundingClientRect();
-    var fx = (e.clientX - box.left) / box.width, fy = (e.clientY - box.top) / box.height;
+  // Arrastar o dedo em volta do VIN marca o recorte; um toque simples tenta faixas em volta do ponto.
+  var drag = null;
+  function imgPoint(e) {
+    var box = $('pickImg').getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - box.left) / box.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - box.top) / box.height)),
+      px: e.clientX, py: e.clientY
+    };
+  }
+  function showMark(r, W, H) {
+    var m = $('pickMark');
+    m.style.left = (r[0] / W * 100) + '%'; m.style.top = (r[1] / H * 100) + '%';
+    m.style.width = (r[2] / W * 100) + '%'; m.style.height = (r[3] / H * 100) + '%';
+    m.classList.remove('hidden');
+  }
+  $('pickImg').addEventListener('pointerdown', function (e) {
+    if (!pickSrc || busy) return;
+    e.preventDefault();
+    try { this.setPointerCapture(e.pointerId); } catch (err) {}
+    drag = { a: imgPoint(e), b: imgPoint(e) };
+  });
+  $('pickImg').addEventListener('pointermove', function (e) {
+    if (!drag || !pickSrc) return;
+    drag.b = imgPoint(e);
     var W = pickSrc.width, H = pickSrc.height;
-    var cx = fx * W, cy = fy * H;
-    // Faixa em volta do toque; se não ler, tenta uma faixa mais larga.
+    var x0 = Math.min(drag.a.x, drag.b.x) * W, y0 = Math.min(drag.a.y, drag.b.y) * H;
+    showMark([x0, y0, Math.abs(drag.b.x - drag.a.x) * W, Math.abs(drag.b.y - drag.a.y) * H], W, H);
+  });
+  $('pickImg').addEventListener('pointerup', function (e) {
+    if (!drag || !pickSrc) return;
+    drag.b = imgPoint(e);
+    var d = drag; drag = null;
+    var W = pickSrc.width, H = pickSrc.height;
+    var moved = Math.abs(d.b.px - d.a.px) + Math.abs(d.b.py - d.a.py);
+    if (moved > 25) {
+      var x0 = Math.min(d.a.x, d.b.x) * W, x1 = Math.max(d.a.x, d.b.x) * W;
+      var y0 = Math.min(d.a.y, d.b.y) * H, y1 = Math.max(d.a.y, d.b.y) * H;
+      var padX = (x1 - x0) * 0.08, padY = (y1 - y0) * 0.25;
+      var sel = [Math.max(0, x0 - padX), Math.max(0, y0 - padY), 0, 0];
+      sel[2] = Math.min(W, x1 + padX) - sel[0]; sel[3] = Math.min(H, y1 + padY) - sel[1];
+      showMark(sel, W, H);
+      readPick([sel]);
+      return;
+    }
+    var cx = d.b.x * W, cy = d.b.y * H;
     function band(wFrac, hRatio) {
       var bw = Math.min(W, W * wFrac), bh = Math.min(H, bw * hRatio);
       var x = Math.max(0, Math.min(W - bw, cx - bw / 2)), y = Math.max(0, Math.min(H - bh, cy - bh / 2));
       return [x, y, bw, bh];
     }
-    var a = band(0.6, 0.22), b = band(1, 0.2);
-    var m = $('pickMark');
-    m.style.left = (a[0] / W * 100) + '%'; m.style.top = (a[1] / H * 100) + '%';
-    m.style.width = (a[2] / W * 100) + '%'; m.style.height = (a[3] / H * 100) + '%';
-    m.classList.remove('hidden');
-    readPick([a, b]);
+    var a = band(0.35, 0.25), b = band(0.6, 0.22), c = band(1, 0.2);
+    showMark(b, W, H);
+    readPick([a, b, c]);
   });
+  $('pickImg').addEventListener('pointercancel', function () { drag = null; });
   $('btnPickAll').onclick = function () {
     if (!pickSrc) return;
     var W = pickSrc.width, H = pickSrc.height;
