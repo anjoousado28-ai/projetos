@@ -38,6 +38,10 @@ input[type=text], input:not([type]), #manualInput, #confirmInput {
 .zoom input { flex: 1; }
 .hint { color: var(--muted); font-size: 13px; margin: 8px 2px 0; }
 
+.pick { background: var(--panel); border: 2px solid var(--blue); border-radius: 14px; padding: 12px; }
+.pick-wrap { position: relative; }
+.pick-wrap img { width: 100%; display: block; border-radius: 8px; touch-action: manipulation; }
+.pick-mark { position: absolute; border: 3px solid #facc15; border-radius: 6px; pointer-events: none; }
 .confirm { background: var(--panel); border: 2px solid var(--amber); border-radius: 14px; padding: 12px; }
 .confirm-title { font-weight: 700; margin-bottom: 8px; }
 .confirm-title small { color: var(--muted); font-weight: 400; }

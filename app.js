@@ -352,9 +352,30 @@
       d[i] = g; if (g < min) min = g; if (g > max) max = g;
     }
     var range = Math.max(1, max - min);
+    var hist = new Array(256).fill(0), n = d.length / 4;
     for (i = 0; i < d.length; i += 4) {
-      g = (d[i] - min) * 255 / range;
-      if (invert) g = 255 - g;
+      g = Math.round((d[i] - min) * 255 / range);
+      d[i] = g; hist[g]++;
+    }
+    var thr = -1;
+    if (invert === 'bin') {
+      // Preto e branco (Otsu); fundo sempre branco. Ajuda com reflexo e placa metálica.
+      var sumAll = 0, sumB = 0, wB = 0, best = 0;
+      for (i = 0; i < 256; i++) sumAll += i * hist[i];
+      for (i = 0; i < 256; i++) {
+        wB += hist[i]; if (!wB) continue;
+        var wF = n - wB; if (!wF) break;
+        sumB += i * hist[i];
+        var mB = sumB / wB, mF = (sumAll - sumB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+        if (v > best) { best = v; thr = i; }
+      }
+      var dark = 0; for (i = 0; i <= thr; i++) dark += hist[i];
+      var darkIsBg = dark > n / 2;
+    }
+    for (i = 0; i < d.length; i += 4) {
+      g = d[i];
+      if (thr >= 0) g = (g > thr) !== !!darkIsBg ? 255 : 0;
+      else if (invert) g = 255 - g;
       d[i] = d[i + 1] = d[i + 2] = g;
     }
     x.putImageData(img, 0, 0);
@@ -365,17 +386,19 @@
     return getWorker().then(function (w) { return w.recognize(c); }).then(function (r) { return r.data.text || ''; });
   }
 
-  // Lê texto; se não achar, tenta de novo com cores invertidas (texto claro em fundo escuro).
+  // Lê texto em até 3 tratamentos (normal, invertido, preto e branco); para no primeiro VIN válido.
   function ocrRegion(src, sx, sy, sw, sh) {
-    return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, false)).then(function (t) {
-      var c = VIN.fromOcr(t);
-      if (c.valid.length) return t;
-      return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, true)).then(function (t2) {
-        var c2 = VIN.fromOcr(t2);
-        if (c2.valid.length || (!c.invalid.length && c2.invalid.length)) return t2;
-        return t;
+    var modes = [false, true, 'bin'], fallback = '';
+    function next(i) {
+      if (i >= modes.length) return Promise.resolve(fallback);
+      return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, modes[i])).then(function (t) {
+        var c = VIN.fromOcr(t);
+        if (c.valid.length) return t;
+        if (!fallback && c.invalid.length) fallback = t;
+        return next(i + 1);
       });
-    });
+    }
+    return next(0);
   }
 
   $('btnOcr').onclick = function () {
@@ -426,24 +449,77 @@
         t = decodeRotations(full);
       }
       if (t && handleBarcode(t, 'foto · código de barras')) return;
-      // 2) texto: foto inteira e faixa do meio
-      busy = true;
-      var sc = Math.min(1, 2400 / Math.max(w, h));
-      var base = document.createElement('canvas');
-      base.width = Math.round(w * sc); base.height = Math.round(h * sc);
-      base.getContext('2d').drawImage(img, 0, 0, base.width, base.height);
-      ocrRegion(base, 0, 0, base.width, base.height).then(function (text) {
-        if (handleOcr(text, 'foto · texto')) return true;
-        return ocrRegion(base, 0, base.height * 0.3, base.width, base.height * 0.4).then(function (t2) { return handleOcr(t2, 'foto · texto'); });
-      }).then(function (found) {
-        if (!found) toast('Não achei VIN na foto. Tire mais de perto, com o VIN reto, ou digite.', 'warn');
-      }).catch(function (e) {
-        toast('Erro ao ler a foto: ' + (e && e.message || e), 'err');
-      }).then(function () { busy = false; });
+      // 2) texto (vidro): o usuário toca no VIN e lemos esse pedaço em resolução cheia.
+      showPick(img);
     };
     img.onerror = function () { toast('Não consegui abrir a foto.', 'err'); };
     img.src = url;
   });
+
+  var pickSrc = null;
+  function showPick(img) {
+    var w = img.naturalWidth, h = img.naturalHeight;
+    var sc = Math.min(1, 4032 / Math.max(w, h));
+    pickSrc = document.createElement('canvas');
+    pickSrc.width = Math.round(w * sc); pickSrc.height = Math.round(h * sc);
+    pickSrc.getContext('2d').drawImage(img, 0, 0, pickSrc.width, pickSrc.height);
+    $('pickImg').src = pickSrc.toDataURL('image/jpeg', 0.85);
+    $('pickMark').classList.add('hidden');
+    $('pickState').textContent = 'Não achei código de barras. Toque em cima do VIN para ler o texto.';
+    $('pickState').className = 'msg';
+    $('pick').classList.remove('hidden');
+    $('pick').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+  function hidePick() { $('pick').classList.add('hidden'); $('pickImg').removeAttribute('src'); pickSrc = null; }
+  $('btnPickCancel').onclick = hidePick;
+
+  function readPick(regions) {
+    if (busy || !pickSrc) return;
+    busy = true;
+    $('pickState').textContent = 'Lendo texto…'; $('pickState').className = 'msg';
+    var src = pickSrc;
+    function next(i, firstText) {
+      if (i >= regions.length) return Promise.resolve(firstText ? handleOcr(firstText, 'foto · vidro') : false);
+      var r = regions[i];
+      return ocrRegion(src, r[0], r[1], r[2], r[3]).then(function (t) {
+        if (VIN.fromOcr(t).valid.length) return handleOcr(t, 'foto · vidro');
+        return next(i + 1, firstText || (VIN.fromOcr(t).invalid.length ? t : ''));
+      });
+    }
+    next(0, '').then(function (found) {
+      if (found) { hidePick(); return; }
+      $('pickState').textContent = 'Não achei o VIN aí. Toque bem em cima dos números, tire outra foto mais de perto ou digite.';
+      $('pickState').className = 'msg warn';
+    }).catch(function (e) {
+      $('pickState').textContent = 'Erro ao ler: ' + (e && e.message || e); $('pickState').className = 'msg err';
+    }).then(function () { busy = false; });
+  }
+
+  $('pickImg').addEventListener('click', function (e) {
+    if (!pickSrc) return;
+    var box = this.getBoundingClientRect();
+    var fx = (e.clientX - box.left) / box.width, fy = (e.clientY - box.top) / box.height;
+    var W = pickSrc.width, H = pickSrc.height;
+    var cx = fx * W, cy = fy * H;
+    // Faixa em volta do toque; se não ler, tenta uma faixa mais larga.
+    function band(wFrac, hRatio) {
+      var bw = Math.min(W, W * wFrac), bh = Math.min(H, bw * hRatio);
+      var x = Math.max(0, Math.min(W - bw, cx - bw / 2)), y = Math.max(0, Math.min(H - bh, cy - bh / 2));
+      return [x, y, bw, bh];
+    }
+    var a = band(0.6, 0.22), b = band(1, 0.2);
+    var m = $('pickMark');
+    m.style.left = (a[0] / W * 100) + '%'; m.style.top = (a[1] / H * 100) + '%';
+    m.style.width = (a[2] / W * 100) + '%'; m.style.height = (a[3] / H * 100) + '%';
+    m.classList.remove('hidden');
+    readPick([a, b]);
+  });
+  $('btnPickAll').onclick = function () {
+    if (!pickSrc) return;
+    var W = pickSrc.width, H = pickSrc.height;
+    $('pickMark').classList.add('hidden');
+    readPick([[0, 0, W, H], [0, H * 0.3, W, H * 0.4]]);
+  };
 
   // ---------- Copiar, compartilhar, limpar ----------
   function copyText(text) {
