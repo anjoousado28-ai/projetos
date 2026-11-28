@@ -1,0 +1,484 @@
+(function () {
+  'use strict';
+
+  var KEY = 'vinscanner.list.v1';
+  var $ = function (id) { return document.getElementById(id); };
+  var video = $('video'), canvas = $('canvas');
+  var stream = null, track = null, scanTimer = null, busy = false;
+  var reader = null, worker = null, workerLoading = null;
+  var lastSeen = {}; // vin -> hora da última leitura (evita repetir aviso)
+  var audioCtx = null;
+
+  // ---------- Lista (só no celular) ----------
+  function load() {
+    try { var a = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(a) ? a : []; }
+    catch (e) { return []; }
+  }
+  var items = load();
+  function save() { localStorage.setItem(KEY, JSON.stringify(items)); }
+
+  function render() {
+    var ol = $('list');
+    ol.innerHTML = '';
+    items.forEach(function (it, i) {
+      var li = document.createElement('li');
+      li.id = 'vin-' + it.vin;
+      var num = document.createElement('span');
+      num.className = 'num'; num.textContent = (items.length - i) + '.';
+      li.appendChild(num);
+      var code = document.createElement('code');
+      code.textContent = it.vin;
+      li.appendChild(code);
+      if (!it.checkOk) {
+        var w = document.createElement('span');
+        w.className = 'warn'; w.textContent = 'sem dígito ok'; w.title = 'Adicionado mesmo com dígito verificador errado';
+        li.appendChild(w);
+      }
+      var del = document.createElement('button');
+      del.className = 'del'; del.setAttribute('aria-label', 'Apagar ' + it.vin); del.textContent = '×';
+      del.onclick = function () { removeAt(i); };
+      li.appendChild(del);
+      ol.appendChild(li);
+    });
+    $('count').textContent = items.length + (items.length === 1 ? ' VIN' : ' VINs');
+    $('empty').classList.toggle('hidden', items.length > 0);
+  }
+
+  function indexOfVin(vin) {
+    for (var i = 0; i < items.length; i++) if (items[i].vin === vin) return i;
+    return -1;
+  }
+
+  function add(vin, checkOk, src) {
+    var idx = indexOfVin(vin);
+    if (idx >= 0) {
+      toast('Já está na lista (nº ' + (items.length - idx) + '): ' + vin, 'warn');
+      flash(vin);
+      return false;
+    }
+    items.unshift({ vin: vin, checkOk: !!checkOk, src: src, t: Date.now() });
+    save(); render(); flash(vin); beep();
+    toast('Adicionado: ' + vin + ' (' + items.length + ')', 'ok');
+    return true;
+  }
+
+  var undoItem = null;
+  function removeAt(i) {
+    undoItem = { item: items[i], i: i };
+    items.splice(i, 1); save(); render();
+    toast('Apagado ' + undoItem.item.vin + ' · toque aqui para desfazer', 'info', function () {
+      if (!undoItem) return;
+      if (indexOfVin(undoItem.item.vin) < 0) items.splice(undoItem.i, 0, undoItem.item);
+      undoItem = null; save(); render(); toast('Desfeito', 'ok');
+    });
+  }
+
+  function flash(vin) {
+    var el = document.getElementById('vin-' + vin);
+    if (!el) return;
+    el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+    el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  function listText() {
+    // Ordem em que foram lidos (o mais antigo primeiro), um VIN por linha.
+    return items.slice().reverse().map(function (it) { return it.vin; }).join('\n');
+  }
+
+  // ---------- Avisos ----------
+  var toastTimer = null, toastAction = null;
+  function toast(msg, kind, action) {
+    var t = $('toast');
+    t.textContent = msg; t.className = 'toast show ' + (kind || '');
+    toastAction = action || null;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = 'toast'; toastAction = null; }, action ? 5000 : 2500);
+  }
+  $('toast').onclick = function () { if (toastAction) { var a = toastAction; toastAction = null; a(); } };
+
+  function beep() {
+    try {
+      if (navigator.vibrate) navigator.vibrate(80);
+      if (!audioCtx) return;
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = 1500; g.gain.value = 0.15;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + 0.12);
+    } catch (e) {}
+  }
+
+  // ---------- Conferência manual ----------
+  function showConfirm(vin, src, alts) {
+    $('confirm').classList.remove('hidden');
+    $('confirmSrc').textContent = src ? '(' + src + ')' : '';
+    $('confirmInput').value = vin;
+    $('confirmInput').dataset.src = src || '';
+    var box = $('confirmAlt'); box.innerHTML = '';
+    (alts || []).forEach(function (a) {
+      var b = document.createElement('button');
+      b.className = 'alt'; b.textContent = a;
+      b.onclick = function () { $('confirmInput').value = a; updateConfirm(); };
+      box.appendChild(b);
+    });
+    if (alts && alts.length) {
+      var p = document.createElement('div'); p.className = 'alts-label';
+      p.textContent = 'Sugestões que batem o dígito verificador (confira no carro):';
+      box.insertBefore(p, box.firstChild);
+    }
+    updateConfirm();
+    $('confirm').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  function updateConfirm() {
+    var inp = $('confirmInput');
+    var pos = inp.selectionStart;
+    inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    try { inp.setSelectionRange(pos, pos); } catch (e) {}
+    var r = VIN.validate(inp.value);
+    var m = $('confirmMsg');
+    var dup = indexOfVin(r.vin) >= 0;
+    if (dup) { m.textContent = 'Já está na lista.'; m.className = 'msg warn'; }
+    else if (r.ok) { m.textContent = 'VIN válido.'; m.className = 'msg ok'; }
+    else { m.textContent = r.error; m.className = 'msg err'; }
+    var hardBad = r.vin.length !== 17 || /[IOQ]/.test(r.vin);
+    $('btnConfirmAdd').disabled = hardBad || dup;
+    $('btnConfirmAdd').textContent = r.ok ? 'Adicionar' : 'Adicionar mesmo assim';
+  }
+  $('confirmInput').addEventListener('input', updateConfirm);
+  $('btnConfirmAdd').onclick = function () {
+    var r = VIN.validate($('confirmInput').value);
+    if (r.vin.length !== 17 || /[IOQ]/.test(r.vin)) return;
+    if (!r.ok && !confirm('O dígito verificador não bate. Adicionar ' + r.vin + ' mesmo assim?')) return;
+    if (add(r.vin, r.ok, $('confirmInput').dataset.src)) hideConfirm();
+  };
+  $('btnConfirmCancel').onclick = hideConfirm;
+  function hideConfirm() { $('confirm').classList.add('hidden'); }
+  function confirmOpen() { return !$('confirm').classList.contains('hidden'); }
+
+  // ---------- Digitar ----------
+  function manualCheck() {
+    var inp = $('manualInput');
+    inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    var m = $('manualMsg');
+    if (!inp.value) { m.textContent = ''; return; }
+    var r = VIN.validate(inp.value);
+    if (r.vin.length < 17) { m.textContent = r.vin.length + '/17'; m.className = 'msg'; return; }
+    m.textContent = r.ok ? 'VIN válido.' : r.error; m.className = 'msg ' + (r.ok ? 'ok' : 'err');
+  }
+  $('manualInput').addEventListener('input', manualCheck);
+  function manualAdd() {
+    var r = VIN.validate($('manualInput').value);
+    if (r.ok) { if (add(r.vin, true, 'digitado')) { $('manualInput').value = ''; manualCheck(); } return; }
+    if (r.vin.length === 17 && !/[IOQ]/.test(r.vin)) { showConfirm(r.vin, 'digitado', VIN.fixOne(r.vin)); return; }
+    manualCheck();
+  }
+  $('btnManual').onclick = manualAdd;
+  $('manualInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') manualAdd(); });
+
+  // ---------- Resultado de uma leitura ----------
+  function handleBarcode(text, src, live) {
+    var v = VIN.fromBarcode(text);
+    if (!v) return false;
+    var now = Date.now();
+    if (live && lastSeen[v] && now - lastSeen[v] < 4000) return true;
+    lastSeen[v] = now;
+    var r = VIN.validate(v);
+    if (r.ok) { add(r.vin, true, src); return true; }
+    if (!confirmOpen()) showConfirm(r.vin, src, r.vin.length === 17 ? VIN.fixOne(r.vin) : []);
+    return true;
+  }
+
+  function handleOcr(text, src) {
+    var c = VIN.fromOcr(text);
+    if (c.valid.length === 1 && indexOfVin(c.valid[0]) < 0) { showConfirm(c.valid[0], src, []); return true; }
+    if (c.valid.length >= 1) { showConfirm(c.valid[0], src, c.valid.slice(1, 4)); return true; }
+    if (c.invalid.length) { showConfirm(c.invalid[0], src, c.suggestions); return true; }
+    return false;
+  }
+
+  // ---------- Câmera e código de barras ----------
+  function getReader() {
+    if (reader) return reader;
+    var Z = window.ZXing, hints = new Map();
+    hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [
+      Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.DATA_MATRIX,
+      Z.BarcodeFormat.QR_CODE, Z.BarcodeFormat.PDF_417
+    ]);
+    hints.set(Z.DecodeHintType.TRY_HARDER, true);
+    reader = new ZXingBrowser.BrowserMultiFormatReader(hints);
+    return reader;
+  }
+
+  function decodeCanvas(c) {
+    try { var res = getReader().decodeFromCanvas(c); return res ? res.getText() : null; }
+    catch (e) { return null; }
+  }
+
+  function decodeRotations(c) {
+    var t = decodeCanvas(c);
+    if (t) return t;
+    // Etiqueta de pé (código vertical): tenta girado 90°.
+    var r = document.createElement('canvas');
+    r.width = c.height; r.height = c.width;
+    var x = r.getContext('2d');
+    x.translate(r.width / 2, r.height / 2); x.rotate(Math.PI / 2);
+    x.drawImage(c, -c.width / 2, -c.height / 2);
+    return decodeCanvas(r);
+  }
+
+  var rotateTick = 0;
+  function scanFrame() {
+    if (!stream || busy || confirmOpen() || video.readyState < 2) return;
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return;
+    var scale = Math.min(1, 1280 / Math.max(vw, vh));
+    canvas.width = Math.round(vw * scale); canvas.height = Math.round(vh * scale);
+    canvas.getContext('2d', { willReadFrequently: true }).drawImage(video, 0, 0, canvas.width, canvas.height);
+    var t = decodeCanvas(canvas);
+    if (!t && (rotateTick++ % 3 === 0)) t = decodeRotations(canvas);
+    if (t) handleBarcode(t, 'código de barras', true);
+  }
+
+  function startCamera() {
+    if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast('Este navegador não dá acesso à câmera. Use "Foto".', 'err'); return;
+    }
+    $('scanState').textContent = 'Abrindo câmera…';
+    navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    }).then(function (s) {
+      stream = s; track = s.getVideoTracks()[0];
+      video.srcObject = s;
+      return video.play();
+    }).then(function () {
+      $('viewport').classList.remove('hidden');
+      $('btnCam').classList.add('hidden');
+      $('btnOcr').classList.remove('hidden');
+      $('btnStop').classList.remove('hidden');
+      $('scanState').textContent = 'Procurando código de barras…';
+      setupTrackControls();
+      scanTimer = setInterval(scanFrame, 300);
+    }).catch(function (e) {
+      stopCamera();
+      toast('Não consegui abrir a câmera (' + (e && e.name || e) + '). Libere a câmera para este site em Ajustes > Safari > Câmera.', 'err');
+    });
+  }
+
+  function stopCamera() {
+    clearInterval(scanTimer); scanTimer = null;
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null; track = null; video.srcObject = null;
+    $('viewport').classList.add('hidden');
+    $('btnCam').classList.remove('hidden');
+    $('btnOcr').classList.add('hidden');
+    $('btnStop').classList.add('hidden');
+    $('btnTorch').classList.add('hidden');
+    $('zoomRow').classList.add('hidden');
+  }
+
+  var torchOn = false;
+  function setupTrackControls() {
+    var caps = track && track.getCapabilities ? track.getCapabilities() : {};
+    if (caps.torch) $('btnTorch').classList.remove('hidden');
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+      var z = $('zoom');
+      z.min = caps.zoom.min; z.max = Math.min(caps.zoom.max, 8); z.step = caps.zoom.step || 0.1;
+      var cur = track.getSettings ? track.getSettings().zoom : caps.zoom.min;
+      z.value = cur || caps.zoom.min;
+      $('zoomRow').classList.remove('hidden');
+    }
+  }
+  $('zoom').addEventListener('input', function () {
+    if (track) track.applyConstraints({ advanced: [{ zoom: Number(this.value) }] }).catch(function () {});
+  });
+  $('btnTorch').onclick = function () {
+    if (!track) return;
+    torchOn = !torchOn;
+    track.applyConstraints({ advanced: [{ torch: torchOn }] }).catch(function () { toast('Lanterna não disponível.', 'warn'); });
+  };
+
+  $('btnCam').onclick = startCamera;
+  $('btnStop').onclick = stopCamera;
+  document.addEventListener('visibilitychange', function () { if (document.hidden && stream) stopCamera(); });
+
+  // ---------- OCR (texto do para-brisa) ----------
+  function simdSupported() {
+    try {
+      return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+    } catch (e) { return false; }
+  }
+
+  function loadScript(src) {
+    return new Promise(function (ok, fail) {
+      var s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail;
+      document.head.appendChild(s);
+    });
+  }
+
+  function getWorker() {
+    if (worker) return Promise.resolve(worker);
+    if (workerLoading) return workerLoading;
+    var base = new URL('lib/', location.href).href;
+    workerLoading = (window.Tesseract ? Promise.resolve() : loadScript('lib/tesseract.min.js')).then(function () {
+      return Tesseract.createWorker('eng', 1, {
+        workerPath: base + 'worker.min.js',
+        corePath: base + 'core/' + (simdSupported() ? 'tesseract-core-simd-lstm.wasm.js' : 'tesseract-core-lstm.wasm.js'),
+        langPath: base + 'lang',
+        logger: function (m) {
+          if (m.status && m.status.indexOf('loading') === 0) $('scanState').textContent = 'Preparando leitor de texto… ' + Math.round((m.progress || 0) * 100) + '%';
+        }
+      });
+    }).then(function (w) {
+      return w.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHJKLMNPRSTUVWXYZ0123456789',
+        tessedit_pageseg_mode: '6'
+      }).then(function () { worker = w; return w; });
+    }).catch(function (e) { workerLoading = null; throw e; });
+    return workerLoading;
+  }
+
+  // Prepara a imagem: cinza, contraste e tamanho bom para o OCR.
+  function prepCanvas(src, sx, sy, sw, sh, invert) {
+    var targetW = Math.max(1000, Math.min(2000, sw * 2));
+    var k = targetW / sw;
+    var c = document.createElement('canvas');
+    c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+    var x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+    var img = x.getImageData(0, 0, c.width, c.height), d = img.data, min = 255, max = 0, i, g;
+    for (i = 0; i < d.length; i += 4) {
+      g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      d[i] = g; if (g < min) min = g; if (g > max) max = g;
+    }
+    var range = Math.max(1, max - min);
+    for (i = 0; i < d.length; i += 4) {
+      g = (d[i] - min) * 255 / range;
+      if (invert) g = 255 - g;
+      d[i] = d[i + 1] = d[i + 2] = g;
+    }
+    x.putImageData(img, 0, 0);
+    return c;
+  }
+
+  function ocrCanvas(c) {
+    return getWorker().then(function (w) { return w.recognize(c); }).then(function (r) { return r.data.text || ''; });
+  }
+
+  // Lê texto; se não achar, tenta de novo com cores invertidas (texto claro em fundo escuro).
+  function ocrRegion(src, sx, sy, sw, sh) {
+    return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, false)).then(function (t) {
+      var c = VIN.fromOcr(t);
+      if (c.valid.length) return t;
+      return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, true)).then(function (t2) {
+        var c2 = VIN.fromOcr(t2);
+        if (c2.valid.length || (!c.invalid.length && c2.invalid.length)) return t2;
+        return t;
+      });
+    });
+  }
+
+  $('btnOcr').onclick = function () {
+    if (busy || !stream) return;
+    var vw = video.videoWidth, vh = video.videoHeight;
+    // Mesmo retângulo da guia na tela (90% da largura, 24% da altura, centro), considerando o corte do "cover".
+    var box = video.getBoundingClientRect();
+    var s = Math.max(box.width / vw, box.height / vh);
+    var dispW = box.width / s, dispH = box.height / s;
+    var offX = (vw - dispW) / 2, offY = (vh - dispH) / 2;
+    var sw = dispW * 0.9, sh = dispH * 0.24;
+    var sx = offX + (dispW - sw) / 2, sy = offY + (dispH - sh) / 2;
+    var snap = document.createElement('canvas');
+    snap.width = vw; snap.height = vh;
+    snap.getContext('2d').drawImage(video, 0, 0);
+    busy = true; $('btnOcr').disabled = true;
+    $('scanState').textContent = 'Lendo texto…';
+    ocrRegion(snap, sx, sy, sw, sh).then(function (text) {
+      if (!handleOcr(text, 'texto')) toast('Não achei um VIN no retângulo. Chegue mais perto ou use Foto.', 'warn');
+    }).catch(function (e) {
+      toast('Erro no leitor de texto: ' + (e && e.message || e), 'err');
+    }).then(function () {
+      busy = false; $('btnOcr').disabled = false;
+      if (stream) $('scanState').textContent = 'Procurando código de barras…';
+    });
+  };
+
+  // ---------- Foto (câmera do próprio iPhone) ----------
+  $('photo').addEventListener('change', function () {
+    var f = this.files && this.files[0];
+    this.value = '';
+    if (!f) return;
+    if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    var url = URL.createObjectURL(f), img = new Image();
+    img.onload = function () {
+      URL.revokeObjectURL(url);
+      toast('Lendo foto…', 'info');
+      var w = img.naturalWidth, h = img.naturalHeight;
+      // 1) código de barras na foto inteira (reduzida) e em faixas
+      var scale = Math.min(1, 1600 / Math.max(w, h));
+      var c = document.createElement('canvas');
+      c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      var t = decodeRotations(c);
+      if (!t) {
+        var full = document.createElement('canvas'); full.width = w; full.height = h;
+        full.getContext('2d').drawImage(img, 0, 0);
+        t = decodeRotations(full);
+      }
+      if (t && handleBarcode(t, 'foto · código de barras')) return;
+      // 2) texto: foto inteira e faixa do meio
+      busy = true;
+      var sc = Math.min(1, 2400 / Math.max(w, h));
+      var base = document.createElement('canvas');
+      base.width = Math.round(w * sc); base.height = Math.round(h * sc);
+      base.getContext('2d').drawImage(img, 0, 0, base.width, base.height);
+      ocrRegion(base, 0, 0, base.width, base.height).then(function (text) {
+        if (handleOcr(text, 'foto · texto')) return true;
+        return ocrRegion(base, 0, base.height * 0.3, base.width, base.height * 0.4).then(function (t2) { return handleOcr(t2, 'foto · texto'); });
+      }).then(function (found) {
+        if (!found) toast('Não achei VIN na foto. Tire mais de perto, com o VIN reto, ou digite.', 'warn');
+      }).catch(function (e) {
+        toast('Erro ao ler a foto: ' + (e && e.message || e), 'err');
+      }).then(function () { busy = false; });
+    };
+    img.onerror = function () { toast('Não consegui abrir a foto.', 'err'); };
+    img.src = url;
+  });
+
+  // ---------- Copiar, compartilhar, limpar ----------
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
+    return new Promise(function (ok, fail) {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+      var done = document.execCommand('copy'); document.body.removeChild(ta);
+      done ? ok() : fail(new Error('copy'));
+    });
+  }
+  $('btnCopy').onclick = function () {
+    if (!items.length) { toast('Lista vazia.', 'warn'); return; }
+    copyText(listText()).then(function () { toast('Copiados ' + items.length + ' VINs.', 'ok'); })
+      .catch(function () { toast('Não consegui copiar. Use Compartilhar.', 'err'); });
+  };
+  $('btnShare').onclick = function () {
+    if (!items.length) { toast('Lista vazia.', 'warn'); return; }
+    var text = listText();
+    if (navigator.share) {
+      navigator.share({ text: text }).catch(function (e) { if (e && e.name !== 'AbortError') toast('Não deu para compartilhar.', 'err'); });
+    } else {
+      location.href = 'mailto:?subject=' + encodeURIComponent('VINs') + '&body=' + encodeURIComponent(text);
+    }
+  };
+  $('btnClear').onclick = function () {
+    if (!items.length) return;
+    if (!confirm('Apagar os ' + items.length + ' VINs da lista?')) return;
+    items = []; save(); render(); toast('Lista limpa.', 'ok');
+  };
+
+  render();
+
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+  }
+})();

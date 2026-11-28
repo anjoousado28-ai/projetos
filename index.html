@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VIN Scanner</title>
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="VIN Scanner">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>VIN Scanner</h1>
+  <span id="count" class="count">0 VINs</span>
+</header>
+
+<main>
+  <section class="camera">
+    <div id="viewport" class="viewport hidden">
+      <video id="video" playsinline muted autoplay></video>
+      <div class="guide"><span>VIN aqui</span></div>
+      <div id="scanState" class="scan-state"></div>
+    </div>
+    <div class="modes">
+      <button id="btnCam" class="primary">Abrir câmera</button>
+      <button id="btnOcr" class="hidden">Ler texto (para-brisa)</button>
+      <button id="btnStop" class="ghost hidden">Fechar câmera</button>
+    </div>
+    <div class="modes">
+      <label class="btn-like">Foto (código ou texto)
+        <input id="photo" type="file" accept="image/*" capture="environment" hidden>
+      </label>
+      <button id="btnTorch" class="ghost hidden">Lanterna</button>
+    </div>
+    <div id="zoomRow" class="zoom hidden">
+      <span>Zoom</span><input id="zoom" type="range" min="1" max="1" step="0.1" value="1">
+    </div>
+    <p class="hint">Código de barras: aponte para a etiqueta da porta; lê sozinho. Para-brisa: encaixe o VIN no retângulo e toque em <b>Ler texto</b>. Se não ler, use <b>Foto</b> ou digite.</p>
+  </section>
+
+  <section id="confirm" class="confirm hidden">
+    <div class="confirm-title">Conferir leitura <small id="confirmSrc"></small></div>
+    <input id="confirmInput" maxlength="17" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text">
+    <div id="confirmMsg" class="msg"></div>
+    <div id="confirmAlt" class="alts"></div>
+    <div class="row">
+      <button id="btnConfirmAdd" class="primary">Adicionar</button>
+      <button id="btnConfirmCancel" class="ghost">Descartar</button>
+    </div>
+  </section>
+
+  <section class="manual">
+    <div class="row">
+      <input id="manualInput" placeholder="Digitar VIN" maxlength="17" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false">
+      <button id="btnManual">Adicionar</button>
+    </div>
+    <div id="manualMsg" class="msg"></div>
+  </section>
+
+  <section class="list">
+    <div class="row actions">
+      <button id="btnCopy" class="primary">Copiar lista</button>
+      <button id="btnShare">Compartilhar</button>
+      <button id="btnClear" class="danger">Limpar</button>
+    </div>
+    <ol id="list"></ol>
+    <p id="empty" class="empty">Nenhum VIN ainda.</p>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+<canvas id="canvas" hidden></canvas>
+
+<script src="lib/zxing-library.min.js"></script>
+<script src="lib/zxing-browser.min.js"></script>
+<script src="vin.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
