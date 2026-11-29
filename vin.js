@@ -135,6 +135,36 @@
     return out;
   }
 
-  var api = { validate: validate, plausible: plausible, checkDigit: checkDigit, clean: clean, fromBarcode: fromBarcode, fromOcr: fromOcr, fixOne: fixOne };
+  // Modo "últimos 6": o fim do VIN (posições 12–17) é 1 caractere + 5 números.
+  var LAST6_RE = /^[A-HJ-NPR-Z0-9][0-9]{5}$/;
+  function last6Ok(s) { return LAST6_RE.test(s); }
+
+  // Candidatos aos 6 últimos a partir do texto do OCR. Um erro no começo do VIN não atrapalha.
+  // Devolve [{ s, strong }] (strong = veio de um VIN inteiro válido).
+  function last6FromOcr(text) {
+    var out = [], seen = {};
+    function push(s, strong) {
+      if (!last6Ok(s)) return;
+      if (seen[s]) { if (strong) seen[s].strong = true; return; }
+      seen[s] = { s: s, strong: strong }; out.push(seen[s]);
+    }
+    fromOcr(text).valid.forEach(function (v) { push(v.slice(11), true); });
+    var raw = String(text || '').toUpperCase().replace(/[OQ]/g, '0').replace(/I/g, '1');
+    raw.split(/\n+/).forEach(function (line) {
+      var toks = line.split(/[^A-Z0-9]+/).filter(Boolean);
+      for (var i = 0; i < toks.length; i++) {
+        var acc = '';
+        for (var j = i; j < Math.min(toks.length, i + 3); j++) {
+          acc += toks[j];
+          // Pedaço com cara de VIN (10 a 20 caracteres, mesmo com erro no meio): pega o fim.
+          if (acc.length >= 10 && acc.length <= 20) push(acc.slice(-6), false);
+        }
+      }
+    });
+    out.sort(function (a, b) { return (b.strong ? 1 : 0) - (a.strong ? 1 : 0); });
+    return out;
+  }
+
+  var api = { validate: validate, plausible: plausible, last6Ok: last6Ok, last6FromOcr: last6FromOcr, checkDigit: checkDigit, clean: clean, fromBarcode: fromBarcode, fromOcr: fromOcr, fixOne: fixOne };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.VIN = api;
 })(this);

@@ -17,6 +17,21 @@
   var items = load();
   function save() { localStorage.setItem(KEY, JSON.stringify(items)); }
 
+  // Modo: 'full' (VIN inteiro) ou 'last6' (só os 6 últimos).
+  var MODE_KEY = 'vinscanner.mode';
+  var mode = localStorage.getItem(MODE_KEY) === 'last6' ? 'last6' : 'full';
+  function isShort() { return mode === 'last6'; }
+  function setMode(m) {
+    mode = m; localStorage.setItem(MODE_KEY, m);
+    $('btnModeFull').classList.toggle('on', m === 'full');
+    $('btnMode6').classList.toggle('on', m === 'last6');
+    $('manualInput').maxLength = m === 'last6' ? 6 : 17;
+    $('manualInput').placeholder = m === 'last6' ? 'Digitar 6 últimos' : 'Digitar VIN';
+    $('confirmInput').maxLength = m === 'last6' ? 6 : 17;
+    $('manualInput').value = ''; $('manualMsg').textContent = '';
+    liveVotes = {}; hideConfirm();
+  }
+
   function render() {
     var ol = $('list');
     ol.innerHTML = '';
@@ -31,7 +46,9 @@
       li.appendChild(code);
       if (!it.checkOk) {
         var w = document.createElement('span');
-        w.className = 'warn'; w.textContent = 'sem dígito ok'; w.title = 'Adicionado mesmo com dígito verificador errado';
+        w.className = 'warn';
+        w.textContent = it.vin.length === 6 ? 'confira' : 'sem dígito ok';
+        w.title = it.vin.length === 6 ? 'Formato fora do comum' : 'Adicionado mesmo com dígito verificador errado';
         li.appendChild(w);
       }
       var del = document.createElement('button');
@@ -45,7 +62,13 @@
   }
 
   function indexOfVin(vin) {
-    for (var i = 0; i < items.length; i++) if (items[i].vin === vin) return i;
+    for (var i = 0; i < items.length; i++) {
+      var v = items[i].vin;
+      if (v === vin) return i;
+      // 6 últimos x VIN inteiro já na lista (ou o contrário) também é repetido.
+      if (vin.length === 6 && v.length === 17 && v.slice(11) === vin) return i;
+      if (vin.length === 17 && v.length === 6 && vin.slice(11) === v) return i;
+    }
     return -1;
   }
 
@@ -122,7 +145,7 @@
     });
     if (alts && alts.length) {
       var p = document.createElement('div'); p.className = 'alts-label';
-      p.textContent = 'Sugestões que batem o dígito verificador (confira no carro):';
+      p.textContent = isShort() ? 'Outras leituras possíveis:' : 'Sugestões que batem o dígito verificador (confira no carro):';
       box.insertBefore(p, box.firstChild);
     }
     updateConfirm();
@@ -133,6 +156,17 @@
     var pos = inp.selectionStart;
     inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     try { inp.setSelectionRange(pos, pos); } catch (e) {}
+    if (isShort()) {
+      var s = inp.value, m6 = $('confirmMsg'), dup6 = s.length === 6 && indexOfVin(s) >= 0;
+      if (dup6) { m6.textContent = 'Já está na lista.'; m6.className = 'msg warn'; }
+      else if (s.length !== 6) { m6.textContent = s.length + '/6'; m6.className = 'msg'; }
+      else if (/[IOQ]/.test(s)) { m6.textContent = 'VIN não tem I, O ou Q (talvez 1 ou 0).'; m6.className = 'msg err'; }
+      else if (VIN.last6Ok(s)) { m6.textContent = 'OK. Confira com o carro.'; m6.className = 'msg ok'; }
+      else { m6.textContent = 'Estranho: os 5 últimos do VIN costumam ser números.'; m6.className = 'msg warn'; }
+      $('btnConfirmAdd').disabled = s.length !== 6 || /[IOQ]/.test(s) || dup6;
+      $('btnConfirmAdd').textContent = 'Adicionar';
+      return;
+    }
     var r = VIN.validate(inp.value);
     var m = $('confirmMsg');
     var dup = indexOfVin(r.vin) >= 0;
@@ -145,6 +179,12 @@
   }
   $('confirmInput').addEventListener('input', updateConfirm);
   $('btnConfirmAdd').onclick = function () {
+    if (isShort()) {
+      var s = $('confirmInput').value;
+      if (s.length !== 6 || /[IOQ]/.test(s)) return;
+      if (add(s, VIN.last6Ok(s), $('confirmInput').dataset.src)) hideConfirm();
+      return;
+    }
     var r = VIN.validate($('confirmInput').value);
     if (r.vin.length !== 17 || /[IOQ]/.test(r.vin)) return;
     if (!r.ok && !confirm('O dígito verificador não bate. Adicionar ' + r.vin + ' mesmo assim?')) return;
@@ -160,12 +200,25 @@
     inp.value = inp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     var m = $('manualMsg');
     if (!inp.value) { m.textContent = ''; return; }
+    if (isShort()) {
+      var s = inp.value;
+      if (s.length < 6) { m.textContent = s.length + '/6'; m.className = 'msg'; return; }
+      m.textContent = VIN.last6Ok(s) ? 'OK.' : 'Estranho: os 5 últimos do VIN costumam ser números.';
+      m.className = 'msg ' + (VIN.last6Ok(s) ? 'ok' : 'warn');
+      return;
+    }
     var r = VIN.validate(inp.value);
     if (r.vin.length < 17) { m.textContent = r.vin.length + '/17'; m.className = 'msg'; return; }
     m.textContent = r.ok ? 'VIN válido.' : r.error; m.className = 'msg ' + (r.ok ? 'ok' : 'err');
   }
   $('manualInput').addEventListener('input', manualCheck);
   function manualAdd() {
+    if (isShort()) {
+      var s = $('manualInput').value;
+      if (s.length !== 6 || /[IOQ]/.test(s)) { manualCheck(); return; }
+      if (add(s, VIN.last6Ok(s), 'digitado')) { $('manualInput').value = ''; manualCheck(); }
+      return;
+    }
     var r = VIN.validate($('manualInput').value);
     if (r.ok) { if (add(r.vin, true, 'digitado')) { $('manualInput').value = ''; manualCheck(); } return; }
     if (r.vin.length === 17 && !/[IOQ]/.test(r.vin)) { showConfirm(r.vin, 'digitado', VIN.fixOne(r.vin)); return; }
@@ -182,12 +235,31 @@
     if (live && lastSeen[v] && now - lastSeen[v] < 4000) return true;
     lastSeen[v] = now;
     var r = VIN.validate(v);
+    if (isShort()) {
+      if (r.ok) { add(r.vin.slice(11), true, src); return true; }
+      if (v.length >= 17 && !confirmOpen()) showConfirm(v.slice(-6), src, []);
+      return true;
+    }
     if (r.ok) { add(r.vin, true, src); return true; }
     if (!confirmOpen()) showConfirm(r.vin, src, r.vin.length === 17 ? VIN.fixOne(r.vin) : []);
     return true;
   }
 
+  // Candidatos de uma leitura de texto, conforme o modo.
+  function ocrCands(text) {
+    if (isShort()) return VIN.last6FromOcr(text).map(function (c) { return c.s; });
+    return VIN.fromOcr(text).valid;
+  }
+
   function handleOcr(text, src) {
+    if (isShort()) {
+      var c6 = VIN.last6FromOcr(text);
+      if (!c6.length) return false;
+      // Veio de um VIN inteiro válido: entra direto. Senão, mostra para conferir.
+      if (c6[0].strong && indexOfVin(c6[0].s) < 0) { add(c6[0].s, true, src); return true; }
+      showConfirm(c6[0].s, src, c6.slice(1, 4).map(function (x) { return x.s; }));
+      return true;
+    }
     var c = VIN.fromOcr(text);
     if (c.valid.length === 1 && indexOfVin(c.valid[0]) < 0) { showConfirm(c.valid[0], src, []); return true; }
     if (c.valid.length >= 1) { showConfirm(c.valid[0], src, c.valid.slice(1, 4)); return true; }
@@ -276,16 +348,16 @@
     ocrRunning = true;
     ocrCanvas(prepared, '6').then(function (text) {
       if (!stream || confirmOpen()) return;
-      var c = VIN.fromOcr(text), now = Date.now();
-      // Só mostra quando o mesmo VIN sai igual em 2 leituras seguidas (em até 6 s).
+      var cands = ocrCands(text), now = Date.now();
+      // Só mostra quando a mesma leitura sai igual em 2 vezes seguidas (em até 6 s).
       for (var k in liveVotes) if (now - liveVotes[k].t > 6000) delete liveVotes[k];
-      c.valid.forEach(function (v) {
-        var e = liveVotes[v] || (liveVotes[v] = { n: 0, t: now });
+      cands.forEach(function (v) {
+        var e = liveVotes[v] || (liveVotes[v] = { n: 0, t: now, text: text });
         e.n++; e.t = now;
       });
-      var hit = c.valid.filter(function (v) { return liveVotes[v].n >= 2; })[0];
-      if (hit) { liveVotes = {}; handleOcr(hit, 'texto · câmera'); }
-      else if (c.valid.length) $('scanState').textContent = 'Achei um VIN, conferindo…';
+      var hit = cands.filter(function (v) { return liveVotes[v].n >= 2; })[0];
+      if (hit) { liveVotes = {}; handleOcr(isShort() ? text : hit, 'texto · câmera'); }
+      else if (cands.length) $('scanState').textContent = 'Achei, conferindo…';
     }).catch(function () {}).then(function () {
       ocrRunning = false; lastAutoOcr = Date.now();
       if (stream && !busy && !Object.keys(liveVotes).length) $('scanState').textContent = 'Procurando código de barras ou VIN no retângulo…';
@@ -504,18 +576,19 @@
   function ocrRegion(src, sx, sy, sw, sh) {
     // Votação: para quando o mesmo VIN sai em 2 tratamentos diferentes. Devolve os VINs
     // mais votados primeiro (um por linha); sem nenhum válido, devolve o melhor texto lido.
-    var modes = [[false, '6'], ['bin', '6'], [false, '7'], [true, '6'], ['bin', '11']], fallback = '', votes = {};
+    var modes = [[false, '6'], ['bin', '6'], [false, '7'], [true, '6'], ['bin', '11']], fallback = '', votes = {}, textOf = {};
     function result() {
       var keys = Object.keys(votes).sort(function (a, b) { return votes[b] - votes[a]; });
-      return keys.length ? keys.join('\n') : fallback;
+      if (!keys.length) return fallback;
+      // Modo 6 últimos: devolve o texto lido que gerou o mais votado. Modo VIN: os VINs, um por linha.
+      return isShort() ? textOf[keys[0]] : keys.join('\n');
     }
     function next(i) {
       if (i >= modes.length) return Promise.resolve(result());
       return ocrCanvas(prepCanvas(src, sx, sy, sw, sh, modes[i][0]), modes[i][1]).then(function (t) {
-        var c = VIN.fromOcr(t);
-        c.valid.forEach(function (v) { votes[v] = (votes[v] || 0) + 1; });
+        ocrCands(t).forEach(function (v) { votes[v] = (votes[v] || 0) + 1; if (!textOf[v]) textOf[v] = t; });
         for (var k in votes) if (votes[k] >= 2) return result();
-        if (!fallback && c.invalid.length) fallback = t;
+        if (!fallback && VIN.fromOcr(t).invalid.length) fallback = t;
         return next(i + 1);
       });
     }
@@ -704,6 +777,9 @@
     items = []; save(); render(); toast('Lista limpa.', 'ok');
   };
 
+  $('btnModeFull').onclick = function () { setMode('full'); };
+  $('btnMode6').onclick = function () { setMode('last6'); };
+  setMode(mode);
   render();
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

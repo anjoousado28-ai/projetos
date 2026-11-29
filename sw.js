@@ -1,5 +1,5 @@
 // Guarda o app no celular para abrir mesmo sem sinal no pátio.
-var CACHE = 'vinscanner-v5';
+var CACHE = 'vinscanner-v6';
 var SHELL = [
   './', 'index.html', 'style.css', 'vin.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
